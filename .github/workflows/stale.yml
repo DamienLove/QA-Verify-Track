@@ -1,0 +1,35 @@
+name: Stale pull requests
+
+on:
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  stale:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/stale@v9
+      with:
+        days-before-issue-stale: -1
+        days-before-issue-close: -1
+
+        days-before-pr-stale: 14
+        days-before-pr-close: 7
+
+        stale-pr-label: 'stale'
+        exempt-pr-labels: 'keep-open,pinned'
+        exempt-draft-pr: true
+
+        stale-pr-message: >-
+          This pull request has no activity for 14 days. Rebase it on `beta`
+          and push. It will close in 7 days if nothing changes.
+        close-pr-message: >-
+          Closed because it had no activity for 21 days. Reopen it after a
+          rebase on `beta` and a green Web CI run.

@@ -48,3 +48,15 @@ serviceAccountKey.json
 *.der
 *.key
 *.pem
+
+# Local environment files (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Playwright
+test-results/
+playwright-report/
+
+# Generated web bundle inside the Android app
+androidApp/app/src/main/assets/www
