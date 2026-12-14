@@ -33,13 +33,13 @@ const encodeBase64 = (value: string) => {
 const getOctokit = async (token?: string): Promise<Octokit> => {
   if (token) {
     const { Octokit } = await import("@octokit/rest");
-    return new Octokit({ auth: token });
+    return new Octokit({ auth: token, request: { timeout: 15000 } });
   }
   if (octokit) return octokit;
   if (!currentToken) throw new Error("GitHub service not initialized. Please configure your token.");
 
   const { Octokit } = await import("@octokit/rest");
-  octokit = new Octokit({ auth: currentToken });
+  octokit = new Octokit({ auth: currentToken, request: { timeout: 15000 } });
   return octokit;
 };
 
