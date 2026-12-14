@@ -60,3 +60,6 @@ playwright-report/
 
 # Generated web bundle inside the Android app
 androidApp/app/src/main/assets/www
+
+# Old wiki scratch directory (was a broken gitlink)
+.wiki-tmp/
