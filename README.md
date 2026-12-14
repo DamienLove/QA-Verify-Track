@@ -1,6 +1,7 @@
 # QA Verify & Track
 
-[![Android CI](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/android_release.yml/badge.svg?branch=main)](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/android_release.yml)
+[![Web CI](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/web-ci.yml/badge.svg?branch=beta)](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/web-ci.yml)
+[![Android CI](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/android-release.yml/badge.svg?branch=beta)](https://github.com/DamienLove/QA-Verify-Track/actions/workflows/android-release.yml)
 
 **QA Verify & Track** is a cross-platform QA assistant designed to streamline the testing workflow for developers and QA engineers. It bridges the gap between GitHub issues/PRs and specific application build numbers, ensuring you are verifying the right fixes on the right build.
 
@@ -36,7 +37,7 @@
     ```
 
 2.  **Environment Configuration:**
-    Copy `.env.example` to `.env.local` and fill in your keys:
+    Copy `.env.example` to `.env.local` and fill in your keys. `.env.local` is for your machine only and stays untracked. Never commit `.env`.
     ```ini
     # Firebase Web Configuration
     VITE_FIREBASE_API_KEY=...
@@ -60,8 +61,18 @@
 4.  **Build & Deploy:**
     ```bash
     npm run build
-    npm run deploy:hosting
     ```
+
+    **Production (Vercel):** the web app is served at `https://qa-verify-track.vercel.app`. Vercel reads the security headers from `vercel.json`. The app uses hash routing, so it needs no rewrite rule. The Content-Security-Policy is report-only there: check the browser console for violations, then change the header name to enforce it.
+
+    **Firebase Hosting (optional):** `npm run deploy:hosting` uploads the `dist` folder to the Firebase Hosting site named in `firebase.json`. The headers for that host live in `firebase.json`.
+
+    **Firestore rules:** deploy them on their own:
+    ```bash
+    npx firebase deploy --only firestore:rules
+    ```
+
+    > **Note:** the Firebase project ID is `qa-verify-and-ttack`. The name contains a typo, but the ID is real. Do not "fix" it in `.firebaserc` or `firebase.json` until the project is renamed in the Firebase console.
 
 ## 📱 Android App Setup
 
@@ -73,6 +84,8 @@
     ./gradlew assembleDebug
     ```
 
+The Android app contains only the native Jetpack Compose UI. It does not bundle a copy of the web app.
+
 ## 🧠 AI Features
 
 QA Verify & Track uses Google's Gemini models to enhance your workflow:
@@ -82,8 +95,19 @@ QA Verify & Track uses Google's Gemini models to enhance your workflow:
 ## 🤝 Contribution
 
 1.  Fork the repository.
-2.  Create a feature branch.
-3.  Submit a Pull Request.
+2.  Create a feature branch from `beta`.
+3.  Rebase on `beta` and make sure `npm run typecheck` and `npm run build` pass.
+4.  Submit a Pull Request.
+
+One open PR per theme. Read [.github/BOT_PR_POLICY.md](.github/BOT_PR_POLICY.md).
+Pull requests with no activity for 14 days get the `stale` label and close after 7 more days.
+
+## 🔑 GitHub token handling
+
+The GitHub token stays in `sessionStorage` for the open browser tab.
+It is never written to Firestore.
+Signing out removes the token and the local notes from the device.
+After you close the tab, you must enter the token again.
 
 ## 📄 License
 

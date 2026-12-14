@@ -12,7 +12,7 @@ export interface Repository {
   name: string;
   displayName?: string;
   apiEndpoint?: string;
-  githubToken?: string; // Stored securely in Firestore rules usually, but here in user doc
+  githubToken?: string; // Session only: kept in sessionStorage, never written to Firestore
   useCustomToken?: boolean;
   avatarUrl?: string;
   apps: AppConfig[];

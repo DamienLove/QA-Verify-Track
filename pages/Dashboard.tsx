@@ -1,0 +1,1718 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { Link, useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom';
+import { Repository, AppConfig, Issue, PullRequest, Comment, GlobalSettings, PullRequestFile, Test } from '../types';
+import { githubService } from '../services/githubService';
+import { auth, firebaseService } from '../services/firebase';
+import { aiService } from '../services/aiService';
+import { themeService, themes } from '../services/themeService';
+import { isValidUrl, sanitizeInput } from '../services/security';
+import { signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, User } from 'firebase/auth';
+import { IssueCard } from '../components/IssueCard';
+import BottomNav from '../components/BottomNav';
+import {
+  normalizeCheckedBuilds,
+  normalizeTest,
+  normalizeTests,
+  getCheckedBuilds,
+  getLatestCheckedBuild,
+  normalizeRepos,
+  parseBuildNumber,
+  resolveGithubToken,
+  describeGithubError,
+} from '../lib/helpers';
+
+const Dashboard = ({ repos, user, globalSettings, onNotesClick }: { repos: Repository[], user: User, globalSettings: GlobalSettings, onNotesClick: () => void }) => {
+    const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+    const repoId = searchParams.get('repo');
+    const conflictPrParam = searchParams.get('conflictPr');
+    const repo = repos.find(r => r.id === repoId) || repos[0];
+
+    const [tab, setTab] = useState<'issues' | 'prs' | 'tests'>(conflictPrParam ? 'prs' : 'issues');
+    const [activeAppId, setActiveAppId] = useState(repo?.apps[0]?.id || '');
+    const [buildNumber, setBuildNumber] = useState(repo?.apps[0]?.buildNumber || '0');
+    const activeApp = repo?.apps.find(app => app.id === activeAppId) || repo?.apps[0];
+    const activeToken = repo ? resolveGithubToken(repo, globalSettings) : '';
+
+    // Performance optimization: Use refs for frequent updates to prevent re-creating callbacks
+    // This prevents the entire issue list from re-rendering on every keystroke in the build number input
+    const buildNumberRef = useRef(buildNumber);
+    const repoRef = useRef(repo);
+
+    useEffect(() => {
+        buildNumberRef.current = buildNumber;
+        repoRef.current = repo;
+    }, [buildNumber, repo]);
+
+    // Test State
+    const [tests, setTests] = useState(() => normalizeTests(repo?.tests));
+    const [generatingTests, setGeneratingTests] = useState(false);
+    const [newTestDesc, setNewTestDesc] = useState('');
+    const [pendingConflictPr, setPendingConflictPr] = useState<number | null>(null);
+
+    useEffect(() => {
+        if (repo) {
+            setTests(normalizeTests(repo.tests));
+        }
+    }, [repo]);
+
+    useEffect(() => {
+        if (!conflictPrParam) return;
+        const parsed = parseInt(conflictPrParam, 10);
+        if (Number.isNaN(parsed)) return;
+        setPendingConflictPr(parsed);
+        setTab('prs');
+    }, [conflictPrParam]);
+
+    useEffect(() => {
+        if (!repo?.apps?.length) {
+            setActiveAppId('');
+            return;
+        }
+        if (!repo.apps.some(app => app.id === activeAppId)) {
+            setActiveAppId(repo.apps[0].id);
+        }
+    }, [repo?.id, repo?.apps, activeAppId]);
+
+    useEffect(() => {
+        if (activeApp?.buildNumber) {
+            setBuildNumber(activeApp.buildNumber);
+        }
+    }, [activeApp?.id, activeApp?.buildNumber]);
+
+    const persistBuildNumber = React.useCallback(async (value: string, appId?: string) => {
+        if (!repo) return;
+        const targetId = appId || activeApp?.id;
+        if (!targetId) return;
+        const updatedApps = repo.apps.map(app =>
+            app.id === targetId ? { ...app, buildNumber: value } : app
+        );
+        const updatedRepo = { ...repo, apps: updatedApps, tests: normalizeTests(tests) };
+        const updatedRepos = repos.map(r => (r.id === repo.id ? updatedRepo : r));
+        try {
+            await firebaseService.saveUserRepos(user.uid, updatedRepos);
+        } catch (e) {
+            console.error("Failed to save build number", e);
+        }
+    }, [repo, activeApp?.id, tests, repos, user.uid]);
+
+    // Debounce build number persistence to prevent Firebase write spam
+    useEffect(() => {
+        const value = (buildNumber || '').trim();
+        // Avoid saving if the value matches what we already have (e.g. on load/switch)
+        const currentStored = (activeApp?.buildNumber || '').trim();
+        if (value === currentStored) return;
+
+        const timer = setTimeout(() => {
+            persistBuildNumber(value);
+        }, 1000);
+
+        return () => clearTimeout(timer);
+    }, [buildNumber, activeApp?.buildNumber, persistBuildNumber]);
+
+    const handleSaveTests = async (updatedTests: Test[]) => {
+        if (!repo) return;
+        const normalizedTests = normalizeTests(updatedTests);
+        const updatedRepo = { ...repo, tests: normalizedTests };
+        const updatedRepos = repos.map(r => r.id === repo.id ? updatedRepo : r);
+
+        // Save to Firebase
+        try {
+            await firebaseService.saveUserRepos(user.uid, updatedRepos);
+        } catch (e) {
+            console.error("Failed to save tests", e);
+        }
+    };
+
+    const handleGenerateTests = async () => {
+        setGeneratingTests(true);
+        try {
+            const generated = await aiService.generateTests(repo.name, repo.displayName || repo.name);
+            const newTests = generated.map(t => ({
+                id: Date.now().toString() + Math.random().toString().slice(2),
+                description: t,
+                checkedBuilds: []
+            }));
+            const updatedTests = normalizeTests([...tests, ...newTests]);
+            setTests(updatedTests);
+            await handleSaveTests(updatedTests);
+        } finally {
+            setGeneratingTests(false);
+        }
+    };
+
+    const handleAddTest = async () => {
+        if (!newTestDesc.trim()) return;
+        const newTest = {
+            id: Date.now().toString(),
+            description: newTestDesc,
+            checkedBuilds: []
+        };
+        const updatedTests = normalizeTests([...tests, newTest]);
+        setTests(updatedTests);
+        setNewTestDesc('');
+        await handleSaveTests(updatedTests);
+    };
+
+    const openTestsForApp = (app: AppConfig) => {
+        setActiveAppId(app.id);
+        setTab('tests');
+        if (app.buildNumber) {
+            setBuildNumber(app.buildNumber);
+        }
+    };
+
+    const toggleTest = async (testId: string) => {
+        const activeBuild = (buildNumber || '').toString().trim();
+        if (!activeBuild) return;
+        const updatedTests = tests.map(t => {
+            if (t.id !== testId) return t;
+            const buildSet = new Set(getCheckedBuilds(t));
+            if (buildSet.has(activeBuild)) {
+                buildSet.delete(activeBuild);
+            } else {
+                buildSet.add(activeBuild);
+            }
+            const nextBuilds = normalizeCheckedBuilds(Array.from(buildSet));
+            return {
+                ...t,
+                checkedBuilds: nextBuilds,
+                lastCheckedBuild: nextBuilds.length ? nextBuilds[nextBuilds.length - 1] : undefined
+            };
+        });
+        setTests(updatedTests);
+        await handleSaveTests(updatedTests);
+    };
+
+    // Ensure GitHub client is ready whenever the selected repo/token changes
+    useEffect(() => {
+        if (activeToken) {
+            githubService.initialize(activeToken);
+        }
+    }, [activeToken]);
+
+    // Real Data State
+    const [allIssues, setAllIssues] = useState<Issue[]>([]);
+    const [issueBuildMap, setIssueBuildMap] = useState<Record<number, number>>({});
+    const [issueVerifyFixMap, setIssueVerifyFixMap] = useState<Record<number, number>>({});
+    const [prs, setPrs] = useState<PullRequest[]>([]);
+    const [loading, setLoading] = useState(false);
+    const [syncType, setSyncType] = useState<'github' | 'store' | null>(null);
+    
+    // State for PR actions
+    const [prProcessing, setPrProcessing] = useState<number | null>(null);
+    const [undoPr, setUndoPr] = useState<{id: number, pr: PullRequest} | null>(null);
+    const [manualResolveIds, setManualResolveIds] = useState<Set<number>>(new Set());
+    const [selectedPrIds, setSelectedPrIds] = useState<Set<number>>(new Set());
+    const [bulkProcessing, setBulkProcessing] = useState(false);
+    const selectedPrs = prs.filter(pr => selectedPrIds.has(pr.id));
+    const allPrsSelected = prs.length > 0 && selectedPrIds.size === prs.length;
+    const somePrsSelected = selectedPrIds.size > 0 && !allPrsSelected;
+    const selectAllRef = useRef<HTMLInputElement | null>(null);
+
+    // Conflict resolution modal state
+    const [conflictPr, setConflictPr] = useState<PullRequest | null>(null);
+    const [conflictFiles, setConflictFiles] = useState<PullRequestFile[]>([]);
+    const [activeConflictFile, setActiveConflictFile] = useState<PullRequestFile | null>(null);
+    const [conflictFileData, setConflictFileData] = useState<{ base: string; head: string; headSha: string } | null>(null);
+    const [conflictLoading, setConflictLoading] = useState(false);
+    const [conflictError, setConflictError] = useState('');
+    const [resolvedFiles, setResolvedFiles] = useState<Set<string>>(new Set());
+    const [resolvingFile, setResolvingFile] = useState(false);
+    type ConflictSegment =
+        | { type: 'equal'; lines: string[] }
+        | { type: 'conflict'; baseLines: string[]; headLines: string[]; resolution?: 'current' | 'incoming' | 'both' };
+    const [conflictSegments, setConflictSegments] = useState<ConflictSegment[]>([]);
+    const [conflictSegmentOrder, setConflictSegmentOrder] = useState<number[]>([]);
+    const [conflictCursor, setConflictCursor] = useState(0);
+    const [fileConflictCounts, setFileConflictCounts] = useState<Record<string, number>>({});
+    const [selectedConflictFiles, setSelectedConflictFiles] = useState<Set<string>>(new Set());
+    const [conflictsCleared, setConflictsCleared] = useState(false);
+
+    // AI Analysis State
+  const [analyzingIds, setAnalyzingIds] = useState<Set<number>>(new Set());
+  const [analysisResults, setAnalysisResults] = useState<Record<number, string>>({});
+  const [syncError, setSyncError] = useState<string>('');
+  const [prError, setPrError] = useState<string>('');
+  const [issueActionIds, setIssueActionIds] = useState<Set<number>>(new Set());
+  const [issueActionError, setIssueActionError] = useState('');
+  const [blockIssue, setBlockIssue] = useState<Issue | null>(null);
+  const [blockReason, setBlockReason] = useState('');
+  const [blockSaving, setBlockSaving] = useState(false);
+  const [blockError, setBlockError] = useState('');
+  const autoFixAvailable = typeof window !== 'undefined' && Boolean((window as any).QAVT_AUTO_FIX?.issueCreated);
+
+  // Use a ref to track analysis state for stable callbacks
+  const analyzingIdsRef = React.useRef(new Set<number>());
+  useEffect(() => {
+      analyzingIdsRef.current = analyzingIds;
+  }, [analyzingIds]);
+
+    // Initial Fetch
+    useEffect(() => {
+        if (repo && activeToken) {
+            handleSync(false); // Initial load without auto-populating build number
+        }
+    }, [repo, activeToken]);
+
+    // fetchStoreBuild: when true, try to auto-populate build number from stored app config (no external store fetch to avoid CORS)
+    const handleSync = async (fetchStoreBuild: boolean = false) => {
+        setLoading(true);
+        setSyncType(fetchStoreBuild ? 'store' : 'github');
+        setSyncError('');
+        if (!activeToken) {
+            setSyncError('Missing GitHub token. Configure a global or repo token.');
+            setLoading(false);
+            setSyncType(null);
+            return;
+        }
+        if (fetchStoreBuild) {
+             const storedBuild = activeApp?.buildNumber;
+             if (storedBuild) {
+                 setBuildNumber(storedBuild.toString());
+             }
+        }
+
+        try {
+            const [fetchedIssues, fetchedPrs] = await Promise.all([
+                githubService.getIssues(repo.owner, repo.name, 'open', true),
+                githubService.getPullRequests(repo.owner, repo.name)
+            ]);
+
+            // SECURITY: Use stricter regex to prevent ReDoS and ensure logic integrity (avoid matching across sentences)
+            const statusRegex = /\b(open|closed|blocked|fixed)\b[\s:,-]*(?:in\s+)?(?:build\s+)?v?\s*(\d+)\b/gi;
+            const verifyFixRegex = /\bverify\s*fix(?:es)?\b[\s:,-]*(?:in\s+)?(?:build\s+)?v?\s*(\d+)\b/gi;
+            const statusBuildMap: Record<number, number> = {};
+            const verifyFixBuildMap: Record<number, number> = {};
+
+            fetchedIssues.forEach((issue) => {
+                if (issue.commentsCount <= 0 || !issue.comments) {
+                    return;
+                }
+                try {
+                  let maxStatusBuild = -1;
+                  let maxVerifyBuild = -1;
+                  for (const c of issue.comments) {
+                    const body = c.text || '';
+                    let m;
+                    statusRegex.lastIndex = 0;
+                    while ((m = statusRegex.exec(body)) !== null) {
+                      const b = parseInt(m[2], 10);
+                      if (!isNaN(b)) {
+                        maxStatusBuild = Math.max(maxStatusBuild, b);
+                      }
+                    }
+                    let v;
+                    verifyFixRegex.lastIndex = 0;
+                    while ((v = verifyFixRegex.exec(body)) !== null) {
+                      const b = parseInt(v[1], 10);
+                      if (!isNaN(b)) {
+                        maxVerifyBuild = Math.max(maxVerifyBuild, b);
+                      }
+                    }
+                  }
+                  if (maxStatusBuild >= 0) {
+                    statusBuildMap[issue.id] = maxStatusBuild;
+                  }
+                  if (maxVerifyBuild >= 0) {
+                    verifyFixBuildMap[issue.id] = maxVerifyBuild;
+                  }
+                } catch (err) {
+                  console.error('Failed to parse comments for issue', issue.number, err);
+                }
+            });
+
+            setAllIssues(fetchedIssues);
+            setIssueBuildMap(statusBuildMap);
+            setIssueVerifyFixMap(verifyFixBuildMap);
+            setPrs(fetchedPrs);
+        } catch (error) {
+            console.error("Sync failed", error);
+            setSyncError(describeGithubError(error));
+        } finally {
+            setLoading(false);
+            setSyncType(null);
+        }
+    };
+
+    const issues = React.useMemo(() => {
+        const targetBuild = parseBuildNumber(buildNumber);
+        return allIssues.filter(issue => {
+            const verifyBuild = issueVerifyFixMap[issue.id];
+            const statusBuild = issueBuildMap[issue.id];
+            if (targetBuild == null) {
+                return verifyBuild != null || statusBuild == null;
+            }
+            if (verifyBuild != null && verifyBuild <= targetBuild) {
+                return true;
+            }
+            if (statusBuild != null) {
+                return false;
+            }
+            return true;
+        });
+    }, [buildNumber, allIssues, issueBuildMap, issueVerifyFixMap]);
+
+    useEffect(() => {
+        if (selectAllRef.current) {
+            selectAllRef.current.indeterminate = somePrsSelected;
+        }
+    }, [somePrsSelected]);
+
+    useEffect(() => {
+        if (prs.length === 0) {
+            setSelectedPrIds(new Set());
+            return;
+        }
+        const available = new Set(prs.map(pr => pr.id));
+        setSelectedPrIds(prev => {
+            const next = new Set([...prev].filter(id => available.has(id)));
+            return next;
+        });
+    }, [prs]);
+
+    const startIssueAction = React.useCallback((issueId: number) => {
+        setIssueActionIds(prev => new Set(prev).add(issueId));
+    }, []);
+
+    const endIssueAction = React.useCallback((issueId: number) => {
+        setIssueActionIds(prev => {
+            const next = new Set(prev);
+            next.delete(issueId);
+            return next;
+        });
+    }, []);
+
+    const handleFixed = React.useCallback(async (id: number, number: number) => {
+        setIssueActionError('');
+        startIssueAction(id);
+        const currentBuild = buildNumberRef.current;
+        const buildTag = (currentBuild || '').trim();
+        const status = buildTag ? `fixed v${buildTag}` : 'fixed';
+        let closed = false;
+        let commentFailed = false;
+        try {
+            try {
+                await githubService.addComment(repo.owner, repo.name, number, status);
+            } catch (e) {
+                commentFailed = true;
+                console.error('Failed to add fixed comment', e);
+            }
+            await githubService.updateIssueStatus(repo.owner, repo.name, number, 'closed');
+            closed = true;
+        } catch (e) {
+            console.error('Failed to close issue', e);
+        } finally {
+            if (closed) {
+                setAllIssues(prev => prev.filter(i => i.id !== id));
+                setIssueBuildMap(prev => {
+                    const next = { ...prev };
+                    delete next[id];
+                    return next;
+                });
+                if (commentFailed) {
+                    setIssueActionError('Issue closed, but failed to add the build comment.');
+                }
+            } else {
+                setIssueActionError('Failed to mark issue fixed. Check your token and try again.');
+            }
+            endIssueAction(id);
+        }
+    }, [repo.owner, repo.name, startIssueAction, endIssueAction]);
+
+    const handleOpen = React.useCallback(async (id: number, number: number) => {
+        setIssueActionError('');
+        startIssueAction(id);
+        const currentBuild = buildNumberRef.current;
+        const buildTag = (currentBuild || '').trim();
+        const status = buildTag ? `open v${buildTag}` : 'open';
+        let commentFailed = false;
+        let reopened = false;
+        try {
+            try {
+                await githubService.addComment(repo.owner, repo.name, number, status);
+            } catch (e) {
+                commentFailed = true;
+                console.error('Failed to add open comment', e);
+            }
+            await githubService.updateIssueStatus(repo.owner, repo.name, number, 'open');
+            reopened = true;
+        } catch (e) {
+            console.error('Failed to mark issue open', e);
+        } finally {
+            if (reopened) {
+                const targetBuild = parseBuildNumber(currentBuild);
+                if (targetBuild != null) {
+                    setIssueBuildMap(prev => {
+                        const current = prev[id] ?? -1;
+                        return { ...prev, [id]: Math.max(current, targetBuild) };
+                    });
+                }
+                if (commentFailed) {
+                    setIssueActionError('Issue reopened, but failed to add the build comment.');
+                }
+            } else {
+                setIssueActionError('Failed to mark issue open. Check your token and try again.');
+            }
+            endIssueAction(id);
+        }
+    }, [repo.owner, repo.name, startIssueAction, endIssueAction]);
+
+    const openBlockPrompt = React.useCallback((issue: Issue) => {
+        setBlockIssue(issue);
+        setBlockReason('');
+        setBlockError('');
+    }, []);
+
+    const handleBlocked = async () => {
+        if (!blockIssue) return;
+        const issueId = blockIssue.id;
+        setBlockSaving(true);
+        setBlockError('');
+        setIssueActionError('');
+        startIssueAction(issueId);
+        try {
+            const buildTag = (buildNumber || '').trim();
+            const reason = blockReason.trim();
+            const status = buildTag ? `blocked v${buildTag}` : 'blocked';
+            const body = reason ? `${status} - ${reason}` : status;
+            await githubService.addComment(repo.owner, repo.name, blockIssue.number, body);
+            const targetBuild = parseBuildNumber(buildNumber);
+            if (targetBuild != null) {
+                setIssueBuildMap(prev => {
+                    const current = prev[issueId] ?? -1;
+                    return { ...prev, [issueId]: Math.max(current, targetBuild) };
+                });
+            }
+            setBlockIssue(null);
+            setBlockReason('');
+        } catch (e) {
+            console.error('Failed to block issue', e);
+            setBlockError('Failed to mark issue blocked. Check your token and try again.');
+            setIssueActionError('Failed to mark issue blocked. Check your token and try again.');
+        } finally {
+            setBlockSaving(false);
+            endIssueAction(issueId);
+        }
+    };
+
+    // --- AI Analysis Handler ---
+    const handleAnalyze = React.useCallback(async (issue: Issue) => {
+        // Use ref to avoid stale closure or dependency loop on analyzingIds
+        if (analyzingIdsRef.current.has(issue.id)) return;
+        
+        setAnalyzingIds(prev => new Set(prev).add(issue.id));
+        try {
+            const result = await aiService.analyzeIssue(issue.title, issue.description);
+            setAnalysisResults(prev => ({...prev, [issue.id]: result}));
+        } finally {
+            setAnalyzingIds(prev => {
+                const next = new Set(prev);
+                next.delete(issue.id);
+                return next;
+            });
+        }
+    }, []);
+
+    const handleAutoFix = React.useCallback((issue: Issue) => {
+        if (!activeToken) {
+            alert("GitHub token is required for Auto Fix.");
+            return;
+        }
+        if (typeof window === 'undefined' || !(window as any).QAVT_AUTO_FIX?.issueCreated) {
+            alert("Auto Fix plugin bridge not detected.");
+            return;
+        }
+
+        const confirmFix = window.confirm(`Auto Fix issue #${issue.number}? This will trigger AI agent and publish a new build.`);
+        if (!confirmFix) return;
+
+        const currentRepo = repoRef.current;
+        const currentBuild = buildNumberRef.current;
+
+        if (!currentRepo) {
+             alert("Repo information is missing.");
+             return;
+        }
+
+        try {
+            const payload = new URLSearchParams({
+                repoId: currentRepo.id,
+                repoOwner: currentRepo.owner,
+                repoName: currentRepo.name,
+                issueNumber: issue.number.toString(),
+                title: issue.title,
+                description: issue.description || '',
+                buildNumber: currentBuild,
+                githubToken: activeToken
+            }).toString();
+            (window as any).QAVT_AUTO_FIX.issueCreated(payload);
+        } catch (e) {
+            console.error('Failed to trigger auto fix', e);
+            alert("Failed to trigger auto fix.");
+        }
+    }, [activeToken]);
+
+    const toggleSelectAllPrs = () => {
+        if (allPrsSelected) {
+            setSelectedPrIds(new Set());
+        } else {
+            setSelectedPrIds(new Set(prs.map(pr => pr.id)));
+        }
+    };
+
+    const togglePrSelection = (prId: number) => {
+        setSelectedPrIds(prev => {
+            const next = new Set(prev);
+            if (next.has(prId)) {
+                next.delete(prId);
+            } else {
+                next.add(prId);
+            }
+            return next;
+        });
+    };
+
+    const clearPrSelection = () => {
+        setSelectedPrIds(new Set());
+    };
+
+    const handleMergeSequence = async (pr: PullRequest) => {
+        setPrProcessing(pr.id);
+        setPrError('');
+        try {
+            if (pr.isDraft) await githubService.markReadyForReview(repo.owner, repo.name, pr.number);
+            await githubService.approvePR(repo.owner, repo.name, pr.number);
+            await githubService.mergePR(repo.owner, repo.name, pr.number);
+            setPrs(prev => prev.filter(p => p.id !== pr.id));
+        } catch (e) {
+            console.error("Merge sequence failed", e);
+            setPrError('Merge failed. Confirm repo access and PR state.');
+        } finally {
+            setPrProcessing(null);
+        }
+    };
+
+    const handleBulkReadyAndMerge = async () => {
+        if (!selectedPrs.length) return;
+        setBulkProcessing(true);
+        setPrError('');
+        try {
+            for (const pr of selectedPrs) {
+                await handleMergeSequence(pr);
+            }
+        } finally {
+            setBulkProcessing(false);
+            clearPrSelection();
+        }
+    };
+
+    const handleBulkReady = async () => {
+        if (!selectedPrs.length) return;
+        setBulkProcessing(true);
+        setPrError('');
+        try {
+            for (const pr of selectedPrs) {
+                if (pr.isDraft) {
+                    await githubService.markReadyForReview(repo.owner, repo.name, pr.number);
+                }
+            }
+            setPrs(prev => prev.map(p => selectedPrIds.has(p.id) ? { ...p, isDraft: false } : p));
+        } catch (e) {
+            console.error("Bulk ready failed", e);
+            setPrError('Failed to mark some PRs ready. Check permissions and try again.');
+        } finally {
+            setBulkProcessing(false);
+            clearPrSelection();
+        }
+    };
+
+    const handleBulkMerge = async () => {
+        if (!selectedPrs.length) return;
+        setBulkProcessing(true);
+        setPrError('');
+        try {
+            for (const pr of selectedPrs) {
+                await githubService.approvePR(repo.owner, repo.name, pr.number);
+                await githubService.mergePR(repo.owner, repo.name, pr.number);
+            }
+            setPrs(prev => prev.filter(p => !selectedPrIds.has(p.id)));
+        } catch (e) {
+            console.error("Bulk merge failed", e);
+            setPrError('Failed to merge some PRs. Confirm repo access and PR states.');
+        } finally {
+            setBulkProcessing(false);
+            clearPrSelection();
+        }
+    };
+
+    const handleBulkClose = async () => {
+        if (!selectedPrs.length) return;
+        setBulkProcessing(true);
+        setPrError('');
+        try {
+            for (const pr of selectedPrs) {
+                await githubService.denyPR(repo.owner, repo.name, pr.number);
+            }
+            setPrs(prev => prev.filter(p => !selectedPrIds.has(p.id)));
+        } catch (e) {
+            console.error("Bulk close failed", e);
+            setPrError('Failed to close some PRs. Check your permissions.');
+        } finally {
+            setBulkProcessing(false);
+            clearPrSelection();
+        }
+    };
+
+    const openConflictResolver = async (pr: PullRequest) => {
+        setPrProcessing(pr.id);
+        setPrError('');
+        setConflictError('');
+        setConflictLoading(true);
+        try {
+            const details = await githubService.getPullRequest(repo.owner, repo.name, pr.number);
+            const mergeableState = (details.mergeable_state || '').toLowerCase();
+            const hasConflicts =
+                details.mergeable === false ||
+                mergeableState === 'dirty' ||
+                mergeableState === 'conflicting';
+
+            if (!hasConflicts) {
+                setPrs(prev => prev.map(p => p.id === pr.id ? { ...p, hasConflicts: false } : p));
+                return;
+            }
+
+            const files = await githubService.getPullRequestFiles(repo.owner, repo.name, pr.number);
+            setConflictPr(pr);
+            setConflictFiles(files);
+            setSelectedConflictFiles(new Set(files.map(file => file.filename)));
+            setFileConflictCounts({});
+            setConflictsCleared(false);
+            activateConflictFile(files[0] || null);
+            setResolvedFiles(new Set());
+        } catch (e) {
+            console.error("Resolve failed", e);
+            setManualResolveIds(prev => new Set(prev).add(pr.id));
+            setPrError('Resolve failed. Check permissions or try manually in GitHub.');
+        } finally {
+            setConflictLoading(false);
+            setPrProcessing(null);
+        }
+    };
+
+    useEffect(() => {
+        if (!pendingConflictPr || loading || !repo) return;
+        const target = prs.find(pr => pr.number === pendingConflictPr);
+        if (target) {
+            setPendingConflictPr(null);
+            openConflictResolver(target);
+            return;
+        }
+        if (prs.length > 0) {
+            setPrError(`PR #${pendingConflictPr} not found in list.`);
+            setPendingConflictPr(null);
+        }
+    }, [pendingConflictPr, prs, loading, repo?.id]);
+
+    const closeConflictResolver = () => {
+        setConflictPr(null);
+        setConflictFiles([]);
+        setActiveConflictFile(null);
+        setConflictFileData(null);
+        setResolvedFiles(new Set());
+        setConflictSegments([]);
+        setConflictSegmentOrder([]);
+        setConflictCursor(0);
+        setFileConflictCounts({});
+        setSelectedConflictFiles(new Set());
+        setConflictsCleared(false);
+        setConflictError('');
+        setConflictLoading(false);
+        setResolvingFile(false);
+    };
+
+    const buildConflictSegments = (baseText: string, headText: string) => {
+        const baseLines = baseText.length ? baseText.split('\n') : [];
+        const headLines = headText.length ? headText.split('\n') : [];
+        const maxCells = 2000000;
+        if (baseLines.length * headLines.length > maxCells) {
+            const segments: ConflictSegment[] = [{
+                type: 'conflict',
+                baseLines,
+                headLines
+            }];
+            return { segments, conflictIndices: [0] };
+        }
+
+        const dp: number[][] = Array.from({ length: baseLines.length + 1 }, () =>
+            new Array(headLines.length + 1).fill(0)
+        );
+
+        for (let i = baseLines.length - 1; i >= 0; i -= 1) {
+            for (let j = headLines.length - 1; j >= 0; j -= 1) {
+                if (baseLines[i] === headLines[j]) {
+                    dp[i][j] = dp[i + 1][j + 1] + 1;
+                } else {
+                    dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+                }
+            }
+        }
+
+        type DiffOp = { type: 'equal' | 'delete' | 'insert'; line: string };
+        const ops: DiffOp[] = [];
+        let i = 0;
+        let j = 0;
+        while (i < baseLines.length && j < headLines.length) {
+            if (baseLines[i] === headLines[j]) {
+                ops.push({ type: 'equal', line: baseLines[i] });
+                i += 1;
+                j += 1;
+            } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+                ops.push({ type: 'delete', line: baseLines[i] });
+                i += 1;
+            } else {
+                ops.push({ type: 'insert', line: headLines[j] });
+                j += 1;
+            }
+        }
+        while (i < baseLines.length) {
+            ops.push({ type: 'delete', line: baseLines[i] });
+            i += 1;
+        }
+        while (j < headLines.length) {
+            ops.push({ type: 'insert', line: headLines[j] });
+            j += 1;
+        }
+
+        const segments: ConflictSegment[] = [];
+        let conflict: { baseLines: string[]; headLines: string[] } | null = null;
+
+        const flushConflict = () => {
+            if (!conflict) return;
+            segments.push({
+                type: 'conflict',
+                baseLines: conflict.baseLines,
+                headLines: conflict.headLines
+            });
+            conflict = null;
+        };
+
+        for (const op of ops) {
+            if (op.type === 'equal') {
+                flushConflict();
+                const last = segments[segments.length - 1];
+                if (last && last.type === 'equal') {
+                    last.lines.push(op.line);
+                } else {
+                    segments.push({ type: 'equal', lines: [op.line] });
+                }
+            } else {
+                if (!conflict) {
+                    conflict = { baseLines: [], headLines: [] };
+                }
+                if (op.type === 'delete') {
+                    conflict.baseLines.push(op.line);
+                } else {
+                    conflict.headLines.push(op.line);
+                }
+            }
+        }
+        flushConflict();
+
+        const conflictIndices = segments.reduce((acc: number[], segment, index) => {
+            if (segment.type === 'conflict') acc.push(index);
+            return acc;
+        }, []);
+
+        return { segments, conflictIndices };
+    };
+
+    const buildResolvedContent = (segments: ConflictSegment[], baseEndsWithNewline: boolean) => {
+        const mergedLines: string[] = [];
+        for (const segment of segments) {
+            if (segment.type === 'equal') {
+                mergedLines.push(...segment.lines);
+            } else {
+                if (segment.resolution === 'incoming') {
+                    mergedLines.push(...segment.headLines);
+                } else if (segment.resolution === 'both') {
+                    mergedLines.push(...segment.baseLines, ...segment.headLines);
+                } else {
+                    mergedLines.push(...segment.baseLines);
+                }
+            }
+        }
+        let merged = mergedLines.join('\n');
+        if (baseEndsWithNewline && merged.length > 0) {
+            merged += '\n';
+        }
+        return merged;
+    };
+
+    const activateConflictFile = (file: PullRequestFile | null) => {
+        setActiveConflictFile(file);
+        setConflictFileData(null);
+        setConflictSegments([]);
+        setConflictSegmentOrder([]);
+        setConflictCursor(0);
+        setConflictError('');
+    };
+
+    const pickNextConflictFile = (
+        currentFilename: string | null,
+        resolvedSet: { has: (value: string) => boolean },
+        selectedSet: { has: (value: string) => boolean }
+    ) => {
+        const selected = conflictFiles.filter(file => selectedSet.has(file.filename));
+        if (!selected.length) return null;
+        const startIndex = currentFilename ? selected.findIndex(file => file.filename === currentFilename) : -1;
+        for (let offset = 1; offset <= selected.length; offset += 1) {
+            const index = (startIndex + offset) % selected.length;
+            const candidate = selected[index];
+            if (!resolvedSet.has(candidate.filename)) {
+                return candidate;
+            }
+        }
+        return null;
+    };
+
+    const toggleConflictFileSelection = (filename: string) => {
+        setSelectedConflictFiles(prev => {
+            const next = new Set<string>(prev);
+            if (next.has(filename)) {
+                next.delete(filename);
+            } else {
+                next.add(filename);
+            }
+            if (activeConflictFile?.filename === filename && !next.has(filename)) {
+                const nextFile = pickNextConflictFile(filename, resolvedFiles, next);
+                activateConflictFile(nextFile);
+            }
+            return next;
+        });
+    };
+
+    useEffect(() => {
+        if (!conflictPr || !activeConflictFile) return;
+        const load = async () => {
+            setConflictLoading(true);
+            setConflictError('');
+            try {
+                const [baseFile, headFile] = await Promise.all([
+                    githubService.getFileContent(repo.owner, repo.name, activeConflictFile.filename, conflictPr.targetBranch),
+                    githubService.getFileContent(repo.owner, repo.name, activeConflictFile.filename, conflictPr.branch)
+                ]);
+                const baseContent = baseFile.content;
+                const headContent = headFile.content;
+                setConflictFileData({
+                    base: baseContent,
+                    head: headContent,
+                    headSha: headFile.sha
+                });
+                const { segments, conflictIndices } = buildConflictSegments(baseContent, headContent);
+                setConflictSegments(segments);
+                setConflictSegmentOrder(conflictIndices);
+                setConflictCursor(0);
+                setFileConflictCounts(prev => ({ ...prev, [activeConflictFile.filename]: conflictIndices.length }));
+                if (conflictIndices.length === 0) {
+                    const nextResolved = new Set(resolvedFiles);
+                    nextResolved.add(activeConflictFile.filename);
+                    setResolvedFiles(nextResolved);
+                    const nextFile = pickNextConflictFile(activeConflictFile.filename, nextResolved, selectedConflictFiles);
+                    activateConflictFile(nextFile);
+                    return;
+                }
+            } catch (e) {
+                console.error('Failed to load conflict file', e);
+                setConflictError('Unable to load file contents for resolution.');
+            } finally {
+                setConflictLoading(false);
+            }
+        };
+        load();
+    }, [conflictPr?.id, activeConflictFile?.filename]);
+
+    const applyConflictResolution = async (mode: 'current' | 'incoming' | 'both') => {
+        if (!conflictPr || !activeConflictFile || !conflictFileData) return;
+        const conflictIndex = conflictSegmentOrder[conflictCursor];
+        if (conflictIndex === undefined) return;
+
+        const updatedSegments = conflictSegments.map((segment, index) => {
+            if (index !== conflictIndex || segment.type !== 'conflict') return segment;
+            return { ...segment, resolution: mode };
+        });
+        setConflictSegments(updatedSegments);
+
+        const isLastConflict = conflictCursor >= conflictSegmentOrder.length - 1;
+        if (!isLastConflict) {
+            setConflictCursor(prev => prev + 1);
+            return;
+        }
+
+        setResolvingFile(true);
+        setConflictError('');
+        try {
+            const mergedContent = buildResolvedContent(
+                updatedSegments,
+                conflictFileData.base.endsWith('\n')
+            );
+            await githubService.updateFileContent(
+                repo.owner,
+                repo.name,
+                activeConflictFile.filename,
+                conflictPr.branch,
+                mergedContent,
+                conflictFileData.headSha,
+                `Resolve conflict for ${activeConflictFile.filename}`
+            );
+            const nextResolved = new Set(resolvedFiles);
+            nextResolved.add(activeConflictFile.filename);
+            setResolvedFiles(nextResolved);
+            await refreshConflictStatus();
+            const nextFile = pickNextConflictFile(activeConflictFile.filename, nextResolved, selectedConflictFiles);
+            activateConflictFile(nextFile);
+        } catch (e) {
+            console.error('Failed to resolve conflict file', e);
+            setConflictError('Failed to update file. Try again or resolve in GitHub.');
+        } finally {
+            setResolvingFile(false);
+        }
+    };
+
+    const refreshConflictStatus = async () => {
+        if (!conflictPr) return;
+        setConflictLoading(true);
+        setConflictError('');
+        try {
+            const details = await githubService.getPullRequest(repo.owner, repo.name, conflictPr.number);
+            const mergeableState = (details.mergeable_state || '').toLowerCase();
+            const hasConflicts =
+                details.mergeable === false ||
+                mergeableState === 'dirty' ||
+                mergeableState === 'conflicting';
+            setPrs(prev => prev.map(p => p.id === conflictPr.id ? { ...p, hasConflicts } : p));
+            setConflictsCleared(!hasConflicts);
+            setConflictPr(prev => prev ? { ...prev, hasConflicts } : prev);
+            if (!hasConflicts) {
+                setManualResolveIds(prev => {
+                    const next = new Set(prev);
+                    next.delete(conflictPr.id);
+                    return next;
+                });
+            }
+        } catch (e) {
+            console.error('Failed to refresh conflict status', e);
+            setConflictError('Unable to refresh merge status. Try again.');
+        } finally {
+            setConflictLoading(false);
+        }
+    };
+
+    const attemptAutoResolve = async () => {
+        if (!conflictPr) return;
+        setConflictLoading(true);
+        setConflictError('');
+        try {
+            const success = await githubService.updateBranch(repo.owner, repo.name, conflictPr.number);
+            if (!success) {
+                setConflictError('Auto-resolve failed. Resolve conflicts manually or choose file-level options.');
+                return;
+            }
+            await refreshConflictStatus();
+        } catch (e) {
+            console.error('Auto-resolve failed', e);
+            setConflictError('Auto-resolve failed. Try again or resolve manually.');
+        } finally {
+            setConflictLoading(false);
+        }
+    };
+
+    const mergeResolvedConflictPr = async () => {
+        if (!conflictPr) return;
+        setConflictLoading(true);
+        setConflictError('');
+        try {
+            if (conflictPr.isDraft) {
+                await githubService.markReadyForReview(repo.owner, repo.name, conflictPr.number);
+            }
+            await githubService.approvePR(repo.owner, repo.name, conflictPr.number);
+            await githubService.mergePR(repo.owner, repo.name, conflictPr.number);
+            setPrs(prev => prev.filter(p => p.id !== conflictPr.id));
+            closeConflictResolver();
+        } catch (e) {
+            console.error('Merge after conflict resolution failed', e);
+            setConflictError('Merge failed. Confirm review status and try again.');
+        } finally {
+            setConflictLoading(false);
+        }
+    };
+
+    const selectedConflictFileList = conflictFiles.filter(file => selectedConflictFiles.has(file.filename));
+    const unresolvedSelectedFiles = selectedConflictFileList.filter(file => !resolvedFiles.has(file.filename));
+    const activeConflictSegmentIndex = conflictSegmentOrder[conflictCursor];
+    const activeConflictSegment = activeConflictSegmentIndex !== undefined
+        ? conflictSegments[activeConflictSegmentIndex]
+        : null;
+    const activeConflictCount = activeConflictFile
+        ? (fileConflictCounts[activeConflictFile.filename] ?? conflictSegmentOrder.length)
+        : 0;
+    const mergeReady = (selectedConflictFileList.length > 0 && unresolvedSelectedFiles.length === 0) || conflictsCleared;
+
+    const handleClosePR = async (pr: PullRequest) => {
+        setPrs(prev => prev.filter(p => p.id !== pr.id));
+        setUndoPr({ id: pr.id, pr });
+        await githubService.denyPR(repo.owner, repo.name, pr.number);
+        setTimeout(() => setUndoPr(null), 5000);
+    };
+
+    const handleUndoClose = async () => {
+        if (!undoPr) return;
+        setPrs(prev => [...prev, undoPr.pr]);
+        setUndoPr(null);
+        await githubService.updateIssueStatus(repo.owner, repo.name, undoPr.pr.number, 'open'); // PRs use issue API for state sometimes or specific PR update
+    };
+
+    if (!repo) return <div className="p-10 text-center">Please select a repository.</div>;
+    if (!activeToken) return <div className="p-10 text-center">Missing GitHub token. Configure a global token or enable a repo token.</div>;
+
+    return (
+        <div className="relative flex h-full min-h-screen w-full flex-col overflow-x-hidden pb-24">
+            <header className="sticky top-0 z-20 bg-background-light/95 dark:bg-background-dark/95 backdrop-blur-md border-b border-gray-200 dark:border-white/5 px-4 py-3 flex items-center gap-3">
+                <div className="flex items-center gap-3 shrink-0">
+                    <button onClick={() => navigate('/')} aria-label="Go back to home" className="p-1 rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors">
+                        <span className="material-symbols-outlined text-slate-900 dark:text-white">arrow_back</span>
+                    </button>
+                    <div>
+                        <h1 className="text-lg font-bold leading-none tracking-tight">QA Dashboard</h1>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 font-medium">{repo?.displayName || repo?.name}</p>
+                    </div>
+                </div>
+                <div className="flex-1 min-w-0 flex items-center justify-end">
+                    <div className="flex items-center gap-2 overflow-x-auto py-1">
+                        <a
+                            href={repo ? `https://github.com/${repo.owner}/${repo.name}/projects` : '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-gray-200 dark:border-white/10 bg-white/70 dark:bg-surface-dark-lighter backdrop-blur-sm px-2.5 py-1.5 text-[10px] sm:text-[11px] font-bold text-gray-700 dark:text-gray-200 hover:text-primary transition-colors whitespace-nowrap"
+                        >
+                            <span className="material-symbols-outlined text-[14px]">dashboard</span>
+                            Projects
+                        </a>
+                        <div className="shrink-0 flex items-center bg-gray-200 dark:bg-surface-dark-lighter rounded-lg p-0.5 border border-transparent dark:border-white/10 whitespace-nowrap">    
+                            <button onClick={() => setTab('issues')} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all ${tab === 'issues' ? 'bg-primary text-black shadow-sm' : 'text-gray-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'}`}>Issues</button>
+                            <button onClick={() => setTab('prs')} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all ${tab === 'prs' ? 'bg-primary text-black shadow-sm' : 'text-gray-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'}`}>PRs</button>
+                            <button onClick={() => setTab('tests')} className={`px-3 py-1.5 rounded-md text-xs font-bold transition-all ${tab === 'tests' ? 'bg-primary text-black shadow-sm' : 'text-gray-500 dark:text-gray-400 hover:text-slate-900 dark:hover:text-white'}`}>Tests</button>
+                        </div>
+                    </div>
+                </div>
+            </header>
+
+            <section className="px-4 py-3 space-y-3">
+                 <div className="flex flex-col gap-3 lg:flex-row lg:items-end">
+                    <div className="flex-1 space-y-1.5">
+                        <label htmlFor="dashboard-target-build" className="text-xs font-semibold text-gray-500 dark:text-[#9db99f] uppercase tracking-wider">Target Build</label>
+                        <div className="relative flex items-center gap-2">
+                            <span className="absolute left-3 material-symbols-outlined text-gray-400 text-[20px]">tag</span>
+                            <input id="dashboard-target-build" className="w-full bg-white dark:bg-input-dark backdrop-blur-sm border-gray-200 dark:border-white/5 rounded-lg py-3 pl-10 pr-3 font-mono font-bold text-lg focus:ring-2 focus:ring-primary focus:border-primary transition-all text-slate-900 dark:text-white" type="text" value={buildNumber} onChange={(e) => { const value = e.target.value; setBuildNumber(value); }} maxLength={20}/>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    onClick={() => handleSync(false)}
+                                    disabled={loading}
+                                    aria-label="Sync with GitHub"
+                                    className="bg-white dark:bg-surface-dark-lighter backdrop-blur-sm border border-gray-200 dark:border-white/5 rounded-lg px-3 py-3 hover:text-primary transition-colors flex items-center gap-1 disabled:opacity-50"
+                                >
+                                    <span className={`material-symbols-outlined ${loading && syncType === 'github' ? 'animate-spin' : ''}`}>sync</span>
+                                    <span className="text-xs font-bold hidden sm:inline">Sync</span>
+                                </button>
+                                <button
+                                    onClick={() => handleSync(true)}
+                                    disabled={loading}
+                                    aria-label="Sync with Store"
+                                    className="bg-white dark:bg-surface-dark-lighter backdrop-blur-sm border border-gray-200 dark:border-white/5 rounded-lg px-3 py-3 hover:text-primary transition-colors flex items-center gap-1 disabled:opacity-50"
+                                >
+                                    {loading && syncType === 'store' ? (
+                                        <div className="size-5 border-2 border-current border-t-transparent rounded-full animate-spin"></div>
+                                    ) : (
+                                        <span className="material-symbols-outlined">system_update_alt</span>
+                                    )}
+                                    <span className="text-xs font-bold hidden sm:inline">Store</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                    <div className="flex-1 space-y-1.5">
+                         <label htmlFor="dashboard-app-variant" className="text-xs font-semibold text-gray-500 dark:text-[#9db99f] uppercase tracking-wider">App Variant</label>
+                         <select
+                             id="dashboard-app-variant"
+                             value={activeApp?.id || ''}
+                             onChange={(e) => setActiveAppId(e.target.value)}
+                             className="w-full bg-white dark:bg-input-dark backdrop-blur-sm border-gray-200 dark:border-white/5 rounded-lg h-[54px] px-3 font-medium text-sm text-slate-900 dark:text-white focus:ring-primary focus:border-primary"
+                         >
+                             {repo?.apps.map(app => (
+                                 <option key={app.id} value={app.id}>
+                                     {app.name} ({app.platform})
+                                 </option>
+                             ))}
+                         </select>
+                    </div>
+                 </div>
+                 <div className="rounded-xl border border-gray-200 dark:border-white/10 bg-white dark:bg-surface-dark-lighter/80 p-3 shadow-sm">
+                     <div className="flex items-center justify-between">
+                         <div>
+                             <p className="text-xs font-bold uppercase tracking-wider text-gray-500 dark:text-gray-400">Test Builds</p>
+                             <p className="text-[11px] text-gray-400">Jump to tests by build and platform.</p>
+                         </div>
+                         <button
+                             onClick={() => setTab('tests')}
+                             className="rounded-lg border border-gray-200 dark:border-white/10 bg-white/70 dark:bg-surface-dark-lighter backdrop-blur-sm px-2.5 py-1.5 text-[10px] font-bold text-gray-700 dark:text-gray-200 hover:text-primary transition-colors"
+                         >
+                             Open Tests
+                         </button>
+                     </div>
+                     <div className="mt-3 space-y-2">
+                         {repo?.apps.map(app => (
+                             <div key={app.id} className="flex flex-col gap-2 rounded-lg border border-gray-100 dark:border-white/5 bg-white/80 dark:bg-black/20 p-2 sm:flex-row sm:items-center sm:justify-between">
+                                 <div>
+                                     <p className="text-sm font-semibold text-slate-900 dark:text-white">{app.name} <span className="text-[11px] text-gray-500">({app.platform})</span></p>
+                                     <p className="text-[11px] text-gray-500">Build #{app.buildNumber || '—'}</p>
+                                 </div>
+                                 <div className="flex items-center gap-2">
+                                     <button
+                                         onClick={() => openTestsForApp(app)}
+                                         className="rounded-lg border border-gray-200 dark:border-white/10 px-3 py-1.5 text-[11px] font-semibold text-gray-700 dark:text-gray-200 hover:text-primary transition-colors"
+                                     >
+                                         View Tests
+                                     </button>
+                                     {app.playStoreUrl && isValidUrl(app.playStoreUrl) ? (
+                                         <a
+                                             href={app.playStoreUrl}
+                                             target="_blank"
+                                             rel="noopener noreferrer"
+                                             className="rounded-lg bg-primary/10 px-3 py-1.5 text-[11px] font-semibold text-primary hover:bg-primary/20"
+                                         >
+                                             Open Test
+                                         </a>
+                                     ) : (
+                                         <span className="text-[10px] uppercase tracking-wide text-gray-400">No test url</span>
+                                     )}
+                                 </div>
+                             </div>
+                         ))}
+                     </div>
+                 </div>
+            </section>
+            <div className="h-px w-full bg-gray-200 dark:bg-white/5 mb-4"></div>
+
+            <main className="flex-1 px-4 space-y-3">
+                {undoPr && (
+                    <div className="flex items-center justify-between bg-gray-900 text-white p-3 rounded-lg animate-slide-in-right shadow-xl">
+                        <span className="text-sm">PR #{undoPr.pr.number} closed.</span>
+                        <button onClick={handleUndoClose} className="text-primary font-bold text-sm uppercase tracking-wider">Undo</button>
+                    </div>
+                )}
+                
+                {loading && <div className="text-center py-10"><div className="inline-block size-8 border-2 border-primary border-t-transparent rounded-full animate-spin"></div></div>}
+
+                {!loading && tab === 'issues' && (
+                    <>
+                        {syncError && <div className="mb-2 rounded-lg border border-red-500/30 bg-red-500/10 text-red-200 text-xs px-3 py-2">{syncError}</div>}
+                        {issueActionError && <div className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-200 text-xs px-3 py-2">{issueActionError}</div>}
+                        <div className="flex justify-between items-center pb-1">
+                             <h2 className="text-sm font-bold text-slate-900 dark:text-white">Pending Verification</h2>
+                             <span className="text-[11px] text-gray-400">{issues.length} remaining</span>
+                        </div>
+                        {issues.length === 0 ? (
+                            <div className="text-center py-10 opacity-50"><span className="material-symbols-outlined text-6xl text-gray-600">check_circle</span><p className="mt-4 text-gray-400">All cleared for build {buildNumber}!</p></div>
+                        ) : (
+                            issues.map(issue => (
+                                <IssueCard
+                                    key={issue.id}
+                                    issue={issue}
+                                    repoId={repo.id}
+                                    isBusy={issueActionIds.has(issue.id)}
+                                    isAnalyzing={analyzingIds.has(issue.id)}
+                                    analysisResult={analysisResults[issue.id]}
+                                    onFixed={handleFixed}
+                                    onOpen={handleOpen}
+                                    onBlock={openBlockPrompt}
+                                    onAnalyze={handleAnalyze}
+                                    onAutoFix={handleAutoFix}
+                                    autoFixAvailable={autoFixAvailable}
+                                />
+                            ))
+                        )}
+                    </>
+                )}
+
+                {!loading && tab === 'prs' && (
+                    <div className="space-y-3">
+                        {prError && <div className="rounded-lg border border-red-500/30 bg-red-500/10 text-red-200 text-xs px-3 py-2">{prError}</div>}
+                        {prs.length === 0 && !prError ? (
+                            <div className="text-center py-20 opacity-50">
+                                <span className="material-symbols-outlined text-6xl text-gray-600 mb-4" aria-hidden="true">source_notes</span>
+                                <p className="text-lg font-bold text-gray-500 dark:text-gray-400">No Open Pull Requests</p>
+                                <p className="text-sm text-gray-400">All caught up! Sync to check for updates.</p>
+                            </div>
+                        ) : null}
+                        {prs.length > 0 && (
+                            <div className="flex items-center justify-between rounded-xl border border-gray-200 dark:border-white/10 bg-white dark:bg-surface-dark-lighter/80 p-3 shadow-sm">
+                                <div className="flex items-center gap-3">
+                                    <input
+                                        ref={selectAllRef}
+                                        type="checkbox"
+                                        className="size-4 accent-primary"
+                                        checked={allPrsSelected}
+                                        onChange={toggleSelectAllPrs}
+                                    />
+                                    <div>
+                                        <p className="text-sm font-bold text-slate-900 dark:text-white">Select all PRs</p>
+                                        <p className="text-[11px] text-gray-500">
+                                            {selectedPrIds.size > 0
+                                                ? `${selectedPrIds.size} of ${prs.length} selected`
+                                                : `${prs.length} total`}
+                                        </p>
+                                    </div>
+                                </div>
+                                <button
+                                    onClick={clearPrSelection}
+                                    disabled={selectedPrIds.size === 0}
+                                    className="text-xs font-bold uppercase tracking-wider text-gray-500 disabled:opacity-40 hover:text-primary"
+                                >
+                                    Clear
+                                </button>
+                            </div>
+                        )}
+                        {prs.map(pr => {
+                             const isProcessing = prProcessing === pr.id;
+                             const isManual = manualResolveIds.has(pr.id);
+
+                             return (
+                                <div key={pr.id} className="group relative bg-white dark:bg-surface-dark backdrop-blur-md rounded-xl p-3 border border-gray-200 dark:border-white/10 shadow-sm transition-all animate-fade-in">
+                                    <div className="flex items-start gap-3 mb-1.5">
+                                        <input
+                                            type="checkbox"
+                                            className="mt-1 size-4 accent-primary"
+                                            checked={selectedPrIds.has(pr.id)}
+                                            onChange={() => togglePrSelection(pr.id)}
+                                        />
+                                        <div className="flex-1">
+                                            <div className="flex justify-between items-start">
+                                                <div className="pr-2">
+                                                    <div className="flex items-center gap-2 mb-1">
+                                                        {pr.isDraft && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300 uppercase tracking-wide">Draft</span>}
+                                                        {pr.hasConflicts && <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-500/10 text-red-500 uppercase tracking-wide flex items-center gap-1"><span className="material-symbols-outlined text-[12px]">warning</span>Conflict</span>}
+                                                    </div>
+                                                    <h3 className="text-slate-900 dark:text-white font-bold text-sm leading-tight">{pr.title}</h3>
+                                                    <div className="text-xs text-gray-500 mt-1">#{pr.number} - {pr.author.name}</div>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2 text-xs text-gray-500 mb-3 font-mono bg-gray-50 dark:bg-white/5 p-1.5 rounded-lg border border-gray-200 dark:border-white/5">
+                                        <span className="text-slate-700 dark:text-gray-300">{pr.branch}</span><span className="material-symbols-outlined text-[12px]">arrow_forward</span><span className="text-slate-700 dark:text-gray-300">{pr.targetBranch}</span>
+                                    </div>
+                                    
+                                    <div className="flex gap-2">
+                                        {pr.hasConflicts ? (
+                                            <>
+                                                <button 
+                                                    disabled={isProcessing}
+                                                    onClick={() => openConflictResolver(pr)}
+                                                    className="flex-1 bg-amber-600/20 text-amber-700 dark:text-amber-500 border border-amber-600/30 font-semibold text-xs py-2 rounded-lg flex items-center justify-center gap-1.5 active:scale-[0.98] disabled:opacity-50"
+                                                >
+                                                    {isProcessing ? 'Loading...' : (
+                                                        <>
+                                                            <span className="material-symbols-outlined text-[16px]">build</span>
+                                                            Resolve Conflicts
+                                                        </>
+                                                    )}
+                                                </button>
+                                                {isManual && (
+                                                    <a
+                                                        href={`https://github.com/${repo.owner}/${repo.name}/pull/${pr.number}/conflicts`}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="flex-1 bg-amber-600/10 text-amber-700 dark:text-amber-400 border border-amber-600/20 font-semibold text-xs py-2 rounded-lg flex items-center justify-center gap-1.5 active:scale-[0.98] hover:bg-amber-600/20"
+                                                    >
+                                                        <span className="material-symbols-outlined text-[16px]">open_in_new</span>
+                                                        Open in GitHub
+                                                    </a>
+                                                )}
+                                            </>
+                                        ) : (
+                                            <button 
+                                                disabled={isProcessing}
+                                                onClick={() => handleMergeSequence(pr)} 
+                                                className={`flex-1 font-bold text-xs py-2 rounded-lg flex items-center justify-center gap-1.5 active:scale-[0.98] disabled:opacity-50 transition-colors ${
+                                                    pr.isDraft 
+                                                    ? 'bg-blue-600 text-white hover:bg-blue-700' 
+                                                    : 'bg-primary text-black hover:bg-primary-hover'
+                                                }`}
+                                            >
+                                                {isProcessing ? 'Processing...' : (
+                                                    <>
+                                                        <span className="material-symbols-outlined text-[18px]">{pr.isDraft ? 'rocket_launch' : 'merge'}</span>
+                                                        {pr.isDraft ? 'Ready & Merge' : 'Merge'}
+                                                    </>
+                                                )}
+                                            </button>
+                                        )}
+                                        <button disabled={isProcessing} onClick={() => handleClosePR(pr)} aria-label="Close pull request" className="px-4 bg-red-500/10 text-red-600 dark:text-red-500 border border-red-500/20 rounded-lg flex items-center justify-center active:scale-[0.98] hover:bg-red-500/20"><span className="material-symbols-outlined text-[20px]">close</span></button>
+                                    </div>
+                                </div>
+                             )
+                        })}
+                    </div>
+                )}
+
+                {tab === 'tests' && (
+                    <div className="space-y-3">
+                        <div className="flex flex-col gap-3">
+                            <div className="bg-white dark:bg-surface-dark-lighter rounded-xl p-3 border border-gray-200 dark:border-white/5 space-y-3">
+                                <h3 className="font-bold text-sm text-slate-900 dark:text-white uppercase tracking-wider">Add Manual Test</h3>
+                                <div className="flex gap-2">
+                                    <input
+                                        type="text"
+                                        value={newTestDesc}
+                                        onChange={e => setNewTestDesc(e.target.value)}
+                                        onKeyDown={e => e.key === 'Enter' && handleAddTest()}
+                                        placeholder="e.g. Verify login with invalid credentials"
+                                        maxLength={255}
+                                        className="flex-1 bg-background-light dark:bg-background-dark border-transparent rounded-lg px-3 py-2 text-sm focus:ring-primary focus:border-primary text-slate-900 dark:text-white"
+                                    />
+                                    <button onClick={handleAddTest} disabled={!newTestDesc.trim()} className="bg-black/5 dark:bg-white/10 hover:bg-black/10 dark:hover:bg-white/20 text-slate-900 dark:text-white px-4 rounded-lg font-bold text-sm disabled:opacity-50">Add</button>
+                                </div>
+                            </div>
+
+                            <button
+                                onClick={handleGenerateTests}
+                                disabled={generatingTests}
+                                className="w-full bg-primary/10 hover:bg-primary/20 text-primary border border-primary/20 rounded-xl p-3 flex items-center justify-center gap-2 font-bold text-sm transition-colors disabled:opacity-50"
+                            >
+                                {generatingTests ? (
+                                    <span className="size-4 border-2 border-current border-t-transparent rounded-full animate-spin"></span>
+                                ) : (
+                                    <span className="material-symbols-outlined text-lg">smart_toy</span>
+                                )}
+                                Generate AI Test Plan
+                            </button>
+                        </div>
+
+                        <div className="space-y-2">
+                             <div className="flex justify-between items-center pb-1">
+                                 <h2 className="text-sm font-bold text-slate-900 dark:text-white">Verification Checklist</h2>
+                                 <span className="text-[11px] text-gray-400">Build #{buildNumber}</span>
+                             </div>
+
+                            {tests.length === 0 ? (
+                                <div className="text-center py-10 opacity-50">
+                                    <span className="material-symbols-outlined text-5xl mb-2">playlist_add_check</span>
+                                    <p className="text-sm font-medium">No tests defined yet.</p>
+                                </div>
+                            ) : (
+                                tests.map(test => {
+                                    const activeBuild = (buildNumber || '').toString().trim();
+                                    const checkedBuilds = getCheckedBuilds(test);
+                                    const isChecked = activeBuild ? checkedBuilds.includes(activeBuild) : false;
+                                    const latestChecked = getLatestCheckedBuild(test);
+                                    return (
+                                        <button
+                                            key={test.id}
+                                            onClick={() => toggleTest(test.id)}
+                                            type="button"
+                                            aria-pressed={isChecked}
+                                            className={`w-full text-left group cursor-pointer flex items-start gap-2 p-2 rounded-xl border transition-all ${isChecked ? 'bg-primary/5 border-primary/20' : 'bg-white dark:bg-surface-dark-lighter border-gray-200 dark:border-white/5 hover:border-primary/30'}`}
+                                        >
+                                            <div className={`mt-0.5 flex-shrink-0 size-5 rounded border flex items-center justify-center transition-colors ${isChecked ? 'bg-primary border-primary text-black' : 'bg-transparent border-gray-400 dark:border-gray-500 group-hover:border-primary'}`}>
+                                                {isChecked && <span className="material-symbols-outlined text-sm font-bold">check</span>}
+                                            </div>
+                                            <div className="flex-1">
+                                                <p className={`text-sm ${isChecked ? 'text-gray-500 line-through' : 'text-slate-900 dark:text-white'}`}>{test.description}</p>
+                                                {latestChecked && !isChecked && (
+                                                    <p className="text-[10px] text-gray-400 mt-1">Last checked on build #{latestChecked}</p>
+                                                )}
+                                            </div>
+                                        </button>
+                                    );
+                                })
+                            )}
+                        </div>
+                    </div>
+                )}
+            </main>
+            {tab === 'prs' && selectedPrIds.size > 0 && (
+                <div className="fixed bottom-20 left-0 right-0 z-40 px-4">
+                    <div className="mx-auto max-w-md rounded-2xl border border-white/10 bg-surface-dark/95 p-3 text-white shadow-2xl backdrop-blur-md">
+                        <div className="flex items-center justify-between">
+                            <span className="text-sm font-semibold">{selectedPrIds.size} selected</span>
+                            <button onClick={clearPrSelection} className="text-[11px] font-bold uppercase tracking-wider text-gray-300 hover:text-primary">
+                                Clear
+                            </button>
+                        </div>
+                        <div className="mt-2 flex items-center gap-2 overflow-x-auto">
+                            <button
+                                onClick={handleBulkReadyAndMerge}
+                                disabled={bulkProcessing}
+                                className="whitespace-nowrap rounded-lg bg-primary px-3 py-2 text-xs font-bold text-black disabled:opacity-50"
+                            >
+                                {bulkProcessing ? 'Working...' : 'Ready + Merge'}
+                            </button>
+                            <button
+                                onClick={handleBulkReady}
+                                disabled={bulkProcessing}
+                                className="whitespace-nowrap rounded-lg border border-white/15 px-3 py-2 text-xs font-semibold text-gray-200 disabled:opacity-50"
+                            >
+                                Ready
+                            </button>
+                            <button
+                                onClick={handleBulkMerge}
+                                disabled={bulkProcessing}
+                                className="whitespace-nowrap rounded-lg border border-white/15 px-3 py-2 text-xs font-semibold text-gray-200 disabled:opacity-50"
+                            >
+                                Merge
+                            </button>
+                            <button
+                                onClick={handleBulkClose}
+                                disabled={bulkProcessing}
+                                className="whitespace-nowrap rounded-lg border border-red-500/40 px-3 py-2 text-xs font-semibold text-red-300 disabled:opacity-50"
+                            >
+                                Close
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            <Link to={`/quick-issue?repo=${repo?.id}&build=${encodeURIComponent(buildNumber)}`} aria-label="Create new issue" className="fixed bottom-24 right-4 z-30 flex h-14 w-14 items-center justify-center rounded-full bg-primary text-black shadow-[0_4px_16px_rgba(19,236,37,0.4)] active:scale-90 transition-transform hover:scale-105"><span className="material-symbols-outlined text-3xl">add</span></Link>
+            <BottomNav onNotesClick={onNotesClick} />
+            {blockIssue && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+                    <div className="w-full max-w-md rounded-xl border border-white/10 bg-surface-dark p-5 text-white shadow-2xl">
+                        <div className="flex items-center justify-between">
+                            <h3 className="text-lg font-bold">Block Issue #{blockIssue.number}</h3>
+                            <button onClick={() => setBlockIssue(null)} aria-label="Close block dialog" className="rounded-full p-1 hover:bg-white/10">
+                                <span className="material-symbols-outlined">close</span>
+                            </button>
+                        </div>
+                        <p className="mt-1 text-xs text-gray-400">Optional reason (saved to the issue as a comment).</p>
+                        <textarea
+                            value={blockReason}
+                            onChange={(e) => setBlockReason(e.target.value)}
+                            className="mt-3 w-full min-h-[120px] rounded-lg bg-input-dark p-3 text-sm text-white"
+                            placeholder="e.g. Waiting on backend fix / missing access"
+                            maxLength={1000}
+                        />
+                        {blockError && <div className="mt-3 rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">{blockError}</div>}
+                        <div className="mt-4 flex items-center justify-end gap-2">
+                            <button onClick={() => setBlockIssue(null)} className="rounded-lg border border-white/10 px-3 py-2 text-xs font-semibold text-gray-200 hover:bg-white/10">Cancel</button>
+                            <button onClick={handleBlocked} disabled={blockSaving} className="rounded-lg bg-red-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">
+                                {blockSaving ? 'Blocking...' : 'Mark Blocked'}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+            {conflictPr && (
+                <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm">
+                    <div className="flex h-[85vh] w-full max-w-5xl flex-col rounded-2xl border border-white/10 bg-surface-dark text-white shadow-2xl">
+                        <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+                            <div>
+                                <h3 className="text-lg font-bold">Resolve Conflicts</h3>
+                                <p className="text-xs text-gray-400">PR #{conflictPr.number} - {conflictPr.title}</p>
+                                <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-400">Conflicts detected</p>
+                            </div>
+                            <button onClick={closeConflictResolver} aria-label="Close conflict resolver" className="rounded-full p-1 hover:bg-white/10">
+                                <span className="material-symbols-outlined">close</span>
+                            </button>
+                        </div>
+                        <div className="flex flex-1 overflow-hidden">
+                            <div className="w-72 border-r border-white/10 overflow-y-auto">
+                                <div className="border-b border-white/5 px-4 py-3">
+                                    <p className="text-xs font-semibold text-gray-300">Changed files</p>
+                                    <p className="text-[11px] text-gray-500">
+                                        {selectedConflictFileList.length} selected - {resolvedFiles.size} resolved
+                                    </p>
+                                </div>
+                                {conflictFiles.length === 0 && (
+                                    <div className="p-4 text-xs text-gray-400">No changed files found.</div>
+                                )}
+                                {conflictFiles.map(file => {
+                                    const isActive = activeConflictFile?.filename === file.filename;
+                                    const isResolved = resolvedFiles.has(file.filename);
+                                    const isSelected = selectedConflictFiles.has(file.filename);
+                                    const conflictCount = fileConflictCounts[file.filename];
+                                    const hasConflicts = conflictCount === undefined ? true : conflictCount > 0;
+                                    const conflictLabel = conflictCount === undefined
+                                        ? 'Checking...'
+                                        : conflictCount === 0
+                                            ? 'No conflicts'
+                                            : `${conflictCount} conflict${conflictCount === 1 ? '' : 's'}`;
+                                    return (
+                                        <button
+                                            key={file.filename}
+                                            onClick={() => {
+                                                if (!isSelected) {
+                                                    setSelectedConflictFiles(prev => new Set(prev).add(file.filename));
+                                                }
+                                                activateConflictFile(file);
+                                            }}
+                                            className={`w-full px-4 py-3 text-left text-xs border-b border-white/5 transition-colors ${
+                                                isActive ? 'bg-white/10' : 'hover:bg-white/5'
+                                            } ${isSelected ? '' : 'opacity-50'}`}
+                                        >
+                                            <div className="flex items-start justify-between gap-2">
+                                                <div className="flex items-start gap-2">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={isSelected}
+                                                        onChange={() => toggleConflictFileSelection(file.filename)}
+                                                        onClick={(e) => e.stopPropagation()}
+                                                        className="mt-0.5 size-3 accent-amber-500"
+                                                    />
+                                                    <span className={`line-clamp-2 ${
+                                                        isActive ? 'text-white' : hasConflicts ? 'text-amber-200' : 'text-gray-300'
+                                                    }`}>{file.filename}</span>
+                                                </div>
+                                                {isResolved && (
+                                                    <span className="rounded-full bg-primary/20 px-2 py-0.5 text-[10px] font-bold text-primary">Resolved</span>
+                                                )}
+                                            </div>
+                                            <div className="mt-1 flex items-center justify-between text-[10px] uppercase">
+                                                <span className="text-gray-500">{file.status}</span>
+                                                <span className={hasConflicts ? 'text-amber-400' : 'text-gray-500'}>
+                                                    {conflictLabel}
+                                                </span>
+                                            </div>
+                                        </button>
+                                    );
+                                })}
+                            </div>
+                            <div className="flex flex-1 flex-col overflow-hidden">
+                                <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
+                                    <div>
+                                        <div className="text-xs text-gray-400">
+                                            {activeConflictFile ? activeConflictFile.filename : 'Select a file to resolve'}
+                                        </div>
+                                        {activeConflictFile && activeConflictCount > 0 && (
+                                            <div className="text-[11px] font-semibold text-amber-400">
+                                                Conflict {Math.min(conflictCursor + 1, activeConflictCount)} of {activeConflictCount}
+                                            </div>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            onClick={() => applyConflictResolution('current')}
+                                            disabled={!activeConflictSegment || resolvingFile}
+                                            className="rounded-lg border border-white/10 px-3 py-1.5 text-[11px] font-semibold text-gray-200 disabled:opacity-40"
+                                        >
+                                            Accept Current
+                                        </button>
+                                        <button
+                                            onClick={() => applyConflictResolution('incoming')}
+                                            disabled={!activeConflictSegment || resolvingFile}
+                                            className="rounded-lg border border-white/10 px-3 py-1.5 text-[11px] font-semibold text-gray-200 disabled:opacity-40"
+                                        >
+                                            Accept Incoming
+                                        </button>
+                                        <button
+                                            onClick={() => applyConflictResolution('both')}
+                                            disabled={!activeConflictSegment || resolvingFile}
+                                            className="rounded-lg bg-amber-400 px-3 py-1.5 text-[11px] font-bold text-black disabled:opacity-40"
+                                        >
+                                            Accept Both
+                                        </button>
+                                    </div>
+                                </div>
+                                <div className="flex-1 overflow-y-auto p-4 space-y-4">
+                                    {conflictError && (
+                                        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                                            {conflictError}
+                                        </div>
+                                    )}
+                                    {conflictLoading && (
+                                        <div className="flex items-center gap-2 text-xs text-gray-400">
+                                            <span className="size-3 border-2 border-gray-300 border-t-transparent rounded-full animate-spin"></span>
+                                            Loading file contents...
+                                        </div>
+                                    )}
+                                    {!conflictLoading && activeConflictFile && conflictFileData && activeConflictSegment && activeConflictSegment.type === 'conflict' && (
+                                        <div className="grid gap-4 md:grid-cols-2">
+                                            <div>
+                                                <p className="text-[11px] font-bold uppercase text-gray-400 mb-2">Current change</p>
+                                                <pre className="whitespace-pre-wrap rounded-lg bg-black/40 p-3 text-[11px] text-gray-200">
+                                                    {activeConflictSegment.baseLines.length
+                                                        ? activeConflictSegment.baseLines.join('\n')
+                                                        : '[no lines]'}
+                                                </pre>
+                                            </div>
+                                            <div>
+                                                <p className="text-[11px] font-bold uppercase text-gray-400 mb-2">Incoming change</p>
+                                                <pre className="whitespace-pre-wrap rounded-lg bg-black/40 p-3 text-[11px] text-gray-200">
+                                                    {activeConflictSegment.headLines.length
+                                                        ? activeConflictSegment.headLines.join('\n')
+                                                        : '[no lines]'}
+                                                </pre>
+                                            </div>
+                                        </div>
+                                    )}
+                                    {!conflictLoading && activeConflictFile && conflictFileData && conflictSegmentOrder.length === 0 && (
+                                        <div className="text-xs text-gray-400">
+                                            No conflict blocks detected for this file.
+                                        </div>
+                                    )}
+                                    {!conflictLoading && activeConflictFile && conflictFileData && !activeConflictSegment && conflictSegmentOrder.length > 0 && (
+                                        <div className="text-xs text-gray-400">
+                                            All conflict blocks resolved for this file.
+                                        </div>
+                                    )}
+                                    {!conflictLoading && !activeConflictFile && (
+                                        <div className="text-xs text-gray-400">Select a file to view and resolve conflicts.</div>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                        <div className="flex items-center justify-between border-t border-white/10 px-5 py-3">
+                            <span className="text-xs text-gray-400">
+                                {unresolvedSelectedFiles.length === 0
+                                    ? 'All selected files resolved'
+                                    : `${unresolvedSelectedFiles.length} files remaining`}
+                            </span>
+                            <div className="flex items-center gap-2">
+                                <button
+                                    onClick={mergeResolvedConflictPr}
+                                    disabled={!mergeReady || conflictLoading}
+                                    className="rounded-lg bg-emerald-400 px-3 py-2 text-xs font-semibold text-black disabled:opacity-40"
+                                >
+                                    Merge PR
+                                </button>
+                                <button
+                                    onClick={attemptAutoResolve}
+                                    disabled={conflictLoading}
+                                    className="rounded-lg border border-white/10 px-3 py-2 text-xs font-semibold text-gray-200 disabled:opacity-40"
+                                >
+                                    Try Auto-Resolve
+                                </button>
+                                <button
+                                    onClick={refreshConflictStatus}
+                                    disabled={conflictLoading}
+                                    className="rounded-lg border border-white/10 px-3 py-2 text-xs font-semibold text-gray-200 disabled:opacity-40"
+                                >
+                                    Recheck Mergeable
+                                </button>
+                                <a
+                                    href={`https://github.com/${repo.owner}/${repo.name}/pull/${conflictPr.number}/conflicts`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="rounded-lg bg-white/10 px-3 py-2 text-xs font-semibold text-gray-100 hover:bg-white/20"
+                                >
+                                    Open in GitHub
+                                </a>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default Dashboard;
