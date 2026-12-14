@@ -461,6 +461,16 @@ const ConfigurationPage = ({
             return;
         }
 
+        // Validate lengths on the server-side logic path (maxLength can be bypassed)
+        if (cleanedData.displayName && cleanedData.displayName.length > 100) {
+            setSaveError('Display name must be 100 characters or less.');
+            return;
+        }
+        if (cleanedData.githubToken && cleanedData.githubToken.length > 512) {
+            setSaveError('Token is too long.');
+            return;
+        }
+
         // Validate Token (no whitespace)
         if (cleanedData.useCustomToken !== false && cleanedData.githubToken) {
             if (/\s/.test(cleanedData.githubToken)) {
@@ -584,7 +594,6 @@ const ConfigurationPage = ({
                                             aria-checked={currentTheme === t.id}
                                             aria-label={`Select ${t.name} theme`}
                                             onClick={() => changeTheme(t.id)}
-                                            aria-label={`Select ${t.name} theme`}
                                             className={`qavt-theme-swatch w-full aspect-square rounded-lg border-2 ${currentTheme === t.id ? 'border-slate-900 dark:border-white scale-110' : 'border-transparent'} transition-all shadow-sm`}
                                             style={{ backgroundColor: t.colors.primary }}
                                             title={t.name}
