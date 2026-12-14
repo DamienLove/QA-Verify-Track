@@ -21,10 +21,13 @@ export const sanitizeUrl = (url: string): string => {
  * Preserves tabs (\t), newlines (\n), and carriage returns (\r).
  * This helps prevent log forging and some injection attacks.
  */
-export const sanitizeInput = (input: string): string => {
+export const sanitizeInput = (input: string, maxLength: number = 10000): string => {
   if (!input) return '';
   // Remove non-printable control characters (ASCII 0-31), except for:
   // \t (9), \n (10), \r (13)
   // Also remove delete (127)
-  return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  const withoutControlChars = input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  return withoutControlChars.length > maxLength
+    ? withoutControlChars.substring(0, maxLength)
+    : withoutControlChars;
 };

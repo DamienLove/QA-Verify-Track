@@ -190,6 +190,7 @@ export const githubService = {
     currentToken = token;
     octokit = null; // Force recreation with new token on next use
     statsCache.clear(); // Clear stats cache when switching tokens/users
+    repoStatsCache.clear(); // Clear repository stats cache too, it is not keyed by token
   },
 
   getOwnerType: async (owner: string): Promise<'User' | 'Organization' | null> => {
