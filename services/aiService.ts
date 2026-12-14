@@ -28,8 +28,8 @@ export const aiService = {
       return "AI analysis disabled (no Gemini API key configured). Add VITE_GEMINI_API_KEY to .env.local to enable.";
     }
 
-    const safeTitle = sanitizeInput(title);
-    const safeDesc = sanitizeInput(description);
+    const safeTitle = sanitizeInput(title, 256);
+    const safeDesc = sanitizeInput(description, 5000);
 
     try {
       const response = await client.models.generateContent({

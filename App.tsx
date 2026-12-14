@@ -439,7 +439,13 @@ const ConfigurationPage = ({
             name: sanitizeInput(formData.name || ''),
             owner: sanitizeInput(formData.owner || ''),
             displayName: sanitizeInput(formData.displayName || ''),
-            githubToken: sanitizeInput(formData.githubToken || '')
+            githubToken: sanitizeInput(formData.githubToken || ''),
+            apps: (formData.apps || []).map(app => ({
+                ...app,
+                name: sanitizeInput(app.name || '', 100),
+                playStoreUrl: sanitizeInput(app.playStoreUrl || '', 2048),
+                buildNumber: sanitizeInput(app.buildNumber || '', 64)
+            }))
         };
 
         if (!cleanedData.name || !cleanedData.owner) {
@@ -461,7 +467,7 @@ const ConfigurationPage = ({
             return;
         }
 
-        // Validate lengths on the server-side logic path (maxLength can be bypassed)
+        // Validate lengths in client logic (the maxLength attribute can be bypassed)
         if (cleanedData.displayName && cleanedData.displayName.length > 100) {
             setSaveError('Display name must be 100 characters or less.');
             return;
@@ -2745,8 +2751,8 @@ const QuickIssuePage = ({ repos, globalSettings }: { repos: Repository[]; global
         setIsSubmitting(true);
         try {
             githubService.initialize(token);
-            const cleanTitle = sanitizeInput(title);
-            const cleanDesc = sanitizeInput(desc);
+            const cleanTitle = sanitizeInput(title, 256);
+            const cleanDesc = sanitizeInput(desc, 5000);
             const created = await githubService.createIssue(repo.id, { title: cleanTitle, description: cleanDesc, labels: [] }, repo.owner, repo.name);
             const tag = (buildNumber || '').trim();
             if (tag) {

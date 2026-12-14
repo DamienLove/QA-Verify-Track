@@ -54,7 +54,7 @@ const Notes = ({ isOpen, onClose, userId }: { isOpen: boolean; onClose: () => vo
       onClick={onClose}
     >
       <div
-        className="bg-surface-dark rounded-lg shadow-2xl w-full max-w-md mx-4 cursor-default"
+        className="bg-surface-dark rounded-lg shadow-2xl w-full max-w-md mx-4 cursor-default animate-fade-in"
         role="dialog"
         aria-modal="true"
         aria-labelledby="notes-modal-title"
